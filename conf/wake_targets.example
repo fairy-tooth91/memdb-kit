@@ -1,0 +1,10 @@
+# memdb 배달원(memdb dispatch)이 깨울 곳 예시 — conf/wake_targets 로 복사해 고친다(설정 MEMDB_WAKE_TARGETS).
+#
+# 꼴: 한 줄에 `path 깨울곳`. # 로 시작하면 주석. 깨울곳은 설정 MEMDB_WAKE_CMD 명령 틀의 {target} 자리에 들어간다
+#     (공백이 있으면 나머지 전체가 깨울곳). 여기 없는 path 는 깨우지 않는다 — 일은 쌓이고 그 방의 다음 입력 · 세션을
+#     열 때 훅이 붙인다. 허브(일을 넣는 세션) path 도 적어 두면 끝남 묶음 한 줄 `[memdb 일 끝 N건 — …]` 을 그리로 넣는다.
+#
+# 예: 방마다 tmux 창 하나(세션 이름:창 이름). MEMDB_WAKE_CMD 예시는 docs/INSTALL-devbox.md 「배달원」 절.
+ws.hub        claude:hub
+ws.room-a     claude:room-a
+ws.room-b     claude:room-b

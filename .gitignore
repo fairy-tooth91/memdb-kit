@@ -1,0 +1,12 @@
+# 설치하면 생기는 개인 설정 · 데이터(공개 저장소에 올리지 않는다)
+conf/memdb.conf
+conf/memdb_roots
+conf/topics.json
+conf/pg-start.sh
+conf/transport
+conf/wake_targets
+log/
+backup/
+__pycache__/
+*.pyc
+*.memdb-bak-*

@@ -1,0 +1,14 @@
+#!/bin/bash
+# (선택) 로컬 PostgreSQL 기동 — 이미 떠 있으면 아무것도 하지 않는다. 여러 번 불러도 안전.
+# 설정 MEMDB_PG_START 에 이 파일(복사본) 경로를 주면, memdb 명령이 DB 에 못 붙을 때 한 번 부르고 훅은 백그라운드로 띄운다.
+# 서비스 관리자(systemd 등)로 PostgreSQL 을 띄우는 PC 에서는 필요 없다.
+PGDATA="${PGDATA:-$HOME/.memdb/pgdata}"
+LOG="${MEMDB_PG_LOG:-$HOME/.memdb/log/postgres.log}"
+
+command -v pg_ctl >/dev/null 2>&1 || { echo "pg-start: pg_ctl 없음" >&2; exit 1; }
+pg_ctl -D "$PGDATA" status >/dev/null 2>&1 && exit 0
+mkdir -p "$(dirname "$LOG")"
+pg_ctl -D "$PGDATA" -l "$LOG" -w -t 30 start >/dev/null 2>&1
+rc=$?
+[ $rc -ne 0 ] && echo "pg-start: 기동 실패(rc=$rc) — $LOG 확인" >&2
+exit $rc

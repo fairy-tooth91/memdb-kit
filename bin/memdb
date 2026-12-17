@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+"""memdb — 세션 기억 DB 명령 (얇은 CLI). 핵심은 ../lib/memdb_core.py, 설정은 ../lib/memdb_config.py.
+
+설계: docs/DESIGN.md 2·7·8·9·10·11·12·13절. 출력은 짧게, 목록은 한 줄씩(≤160자).
+"""
+
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'lib'))
+
+import memdb_config  # noqa: E402
+
+
+def _ensure_python():
+    """이 python 이 3.8 미만이거나 psycopg2 가 없으면 설정 MEMDB_PYTHON 으로 다시 띄운다(install.sh 가 적어 둔다)."""
+    try:
+        import psycopg2  # noqa: F401
+        if sys.version_info >= (3, 8):
+            return
+    except ImportError:
+        pass
+    py = memdb_config.get('MEMDB_PYTHON')
+    if py and not os.environ.get('_MEMDB_REEXEC') and os.path.realpath(py) != os.path.realpath(sys.executable):
+        os.environ['_MEMDB_REEXEC'] = '1'
+        os.execv(py, [py, os.path.realpath(__file__)] + sys.argv[1:])
+    sys.exit('memdb: python 3.8 이상 + psycopg2 가 필요함 — 설정 MEMDB_PYTHON 에 그 python 경로를 적는다')
+
+
+if __name__ == '__main__':
+    _ensure_python()
+
+import psycopg2  # noqa: E402
+
+import memdb_core as mc  # noqa: E402
+
+SESSION = os.environ.get('CLAUDE_SESSION_ID') or os.environ.get('MEMDB_SESSION') or None
+
+
+def _stdin_text():
+    return sys.stdin.read()
+
+
+def _stdin_ready_text(wait=0.2):
+    """표준입력이 터미널이 아니고 wait 초 안에 읽을 것이 있으면 읽는다(닫히지 않는 빈 관에서 멈추지 않게). 없으면 None."""
+    import select
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return None
+        r, _w, _x = select.select([sys.stdin], [], [], wait)
+    except (OSError, ValueError):
+        return None
+    if not r:
+        return None
+    t = sys.stdin.read()
+    return t if t.strip() else None
+
+
+def _body(arg):
+    if arg == '-':
+        return _stdin_text()
+    return arg
+
+
+ALT_PRINT = 3     # 대체 후보 줄 수 상한(넘으면 「그 밖 N건 — memdb hygiene」)
+WRAP_LINES = 10   # wrap 출력 줄 수 상한(7절 5)
+
+
+def _print_alts(alts):
+    """12절 3: 대체 후보 줄. 자동 대체는 하지 않는다."""
+    for new_id, old_id, sim, otitle in alts[:ALT_PRINT]:
+        print(mc.alt_line(new_id, old_id, sim, otitle))
+    if len(alts) > ALT_PRINT:
+        print(f'대체 후보 그 밖 {len(alts) - ALT_PRINT}건 — memdb hygiene')
+
+
+def cmd_add(a, conn):
+    if a.batch is not None:
+        if a.batch != '-':
+            raise mc.MemdbError('--batch 는 - (표준입력)만')
+        recs = []
+        tcache = {}
+        for n, ln in enumerate(_stdin_text().splitlines(), 1):
+            if not ln.strip():
+                continue
+            try:
+                d = json.loads(ln)
+            except json.JSONDecodeError as e:
+                raise mc.MemdbError(f'{n}번째 줄 JSON 오류: {e.msg}')
+            if not isinstance(d, dict) or not d.get('kind') or not d.get('title'):
+                raise mc.MemdbError(f'{n}번째 줄: kind · title 필요')
+            if d['kind'] not in mc.KINDS:
+                raise mc.MemdbError(f'{n}번째 줄 kind 오류: {d["kind"]}')
+            path = mc.resolve_path(d.get('path') or a.path)
+            names = d.get('topics') if d.get('topics') is not None else d.get('topic')
+            try:
+                d['_topics'] = mc.resolve_topics(conn, path, names) if names else []
+            except mc.MemdbError as e:
+                raise mc.MemdbError(f'{n}번째 줄 {e}')
+            d['_path'] = path
+            recs.append(d)
+        if not recs:
+            raise mc.MemdbError('넣을 줄이 없음')
+        out, fresh = [], []
+        try:
+            for d in recs:
+                iid, created = mc.add_item(conn, d['_path'], d['kind'], d['title'], body=d.get('body'),
+                                           issue=d.get('issue'), status=d.get('status'),
+                                           happened_on=d.get('date'), session_id=SESSION, commit=False,
+                                           topics=d['_topics'])
+                out.append(f'#{iid}' + ('' if created else '(있음)'))
+                if created and d['kind'] in mc.ALT_KINDS:
+                    fresh.append((iid, d['kind'], d['_path'], mc.clip(mc.one_line(mc.redacted(d['title'])), 200)))
+            alts = mc.alt_candidates(conn, fresh)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        print(' '.join(out))
+        _print_alts(alts)
+        return 0
+    if not a.kind or not a.title:
+        raise mc.MemdbError('--kind 와 --title 필요 (또는 --batch -)')
+    path = mc.resolve_path(a.path)
+    topics = mc.resolve_topics(conn, path, a.topic) if a.topic else []
+    iid, created = mc.add_item(conn, path, a.kind, a.title, body=_body(a.body),
+                               issue=a.issue, status=a.status, happened_on=a.date, session_id=SESSION,
+                               topics=topics)
+    print(f'#{iid}' + ('' if created else ' (이미 있음)'))
+    if created and a.kind in mc.ALT_KINDS:
+        alts = mc.alt_candidates(conn, [(iid, a.kind, path, mc.clip(mc.one_line(mc.redacted(a.title)), 200))])
+        conn.rollback()
+        _print_alts(alts)
+    return 0
+
+
+def cmd_find(a, conn):
+    path = mc.resolve_path(a.path)
+    topics = mc.resolve_topics(conn, path, a.topic) if a.topic else None
+    r = mc.search(conn, a.words, path, kind=a.kind, since=a.since, until=a.until, all_paths=a.all,
+                  history=a.history, limit=a.n, include_raw=a.raw, topics=topics, unconfirmed=a.all)
+    rows = r['rows']
+    if r.get('dropped'):
+        print('(찾을 낱말 없음 — 불용어 · 한 글자만 있음)')
+        return 0
+    marks = (['AND 0건 → OR'] if r['any_word'] else []) + (['지난 기록에서'] if r['past'] else [])
+    if marks:
+        print('(' + ' · '.join(marks) + ')')
+    for x in rows:
+        print(mc.fmt_item_line(x, topics=x[7]))
+    if not rows:
+        print('(없음)')
+    elif r['more']:
+        print(f'… 더 있음 (-n 으로 늘림, 범위 {"전체" if a.all else path})')
+    if r['kinds']:
+        print(mc.clip('맞은 종류: ' + ' · '.join(f'{k} {n}' for k, n in r['kinds']), mc.LINE_MAX))
+    if r['raw_n']:
+        print(f'(raw 에 {r["raw_n"]}건 더 — --raw)')
+    return 0
+
+
+def cmd_ask(a, conn):
+    print(mc.ask_text(conn, ' '.join(a.question), mc.resolve_path(a.path), limit=a.n))
+    return 0
+
+
+def cmd_synonym(a, conn):
+    if a.op == 'add':
+        st, term, canon = mc.synonym_add(conn, a.term, a.canon)
+        print(f'같은 말 {term} → {canon} ' + {'new': '넣음', 'same': '이미 있음', 'changed': '묶음 바꿈'}[st])
+    else:
+        lines = mc.synonym_lines(conn, a.term)
+        print('\n'.join(lines) if lines else '(없음)')
+    return 0
+
+
+def cmd_wrap(a, conn):
+    text = _stdin_text()
+    if not text.strip():
+        raise mc.MemdbError('표준입력으로 네 블록 글을 준다 (## 현재 상태 · ## 결정 · ## 할 일 · ## 끝난 일)')
+    path = mc.resolve_path(a.path)
+    title = a.title or f'마무리 {mc._dt.datetime.now():%Y-%m-%d %H:%M}'
+    deft = mc.resolve_topics(conn, path, a.topic) if a.topic else []
+    r = mc.apply_blocks(conn, path, text, session_id=SESSION, source=f'memdb wrap:{SESSION or "-"}',
+                        title=title, default_topics=deft, commit=False)
+    cur_note = ''
+    if deft and SESSION:      # 8절 4: 최신 --topic 을 쓴 wrap → sessions.current_topic
+        with conn.cursor() as c:
+            c.execute('update mem.sessions set current_topic = %s where session_id = %s',
+                      (','.join(deft), SESSION))
+            cur_note = ' · 세션 기본 토픽으로 적음' if c.rowcount else ''
+    conn.commit()
+    out = []
+    sid = f'#{r["summary_id"]}' + ('' if r['summary_new'] else ' (이미 있음)') if r['summary_id'] else '-'
+    out.append(f'{path} · summary {sid}')
+    out.append(f'넣음: context {r["context"]} · decision {r["decision"]} · todo {r["todo"]} · done {r["done_new"]}')
+    ids = ' '.join(f'#{i}' for i in r['done_close_ids'])
+    out.append(mc.clip(f'완료 처리한 todo {len(r["done_close_ids"])}: {ids or "없음"}', mc.LINE_MAX))
+    skip = r['skip_decision'] + r['skip_todo'] + r['skip_done']
+    out.append(f'건너뜀 {skip}: 결정 {r["skip_decision"]} · 할 일 {r["skip_todo"]} · 끝난 일 {r["skip_done"]}')
+    if r['missing']:
+        out.append('블록 빠짐: ' + ' · '.join(r['missing'])
+              + (' (이전 context 유지)' if '현재 상태' in r['missing'] else ''))
+    out.append(f'트랙 없음 {r["no_topic"]}건' + (f' · 기본 토픽 {",".join(deft)}{cur_note}' if deft else ''))
+    unk = r['unknown_topics']
+    for name, near in unk[:2] if len(unk) > 3 else unk:
+        out.append(mc.clip(f'모르는 토픽 {name} → 트랙 없이 넣음(가까운 것: {", ".join(near) or "없음"})', mc.LINE_MAX))
+    if len(unk) > 3:
+        out.append(mc.clip('모르는 토픽 그 밖 ' + str(len(unk) - 2) + '개: ' + ', '.join(n for n, _ in unk[2:]), mc.LINE_MAX))
+    alts = r['alt']
+    room = max(WRAP_LINES - len(out), 1)          # 7절 5: wrap 출력 10줄 이하 — 대체 후보는 남은 자리만큼
+    if alts:
+        if len(alts) <= room:
+            out += [mc.alt_line(*x) for x in alts]
+        else:
+            out += [mc.alt_line(*x) for x in alts[:room - 1]]
+            out.append(f'대체 후보 그 밖 {len(alts) - (room - 1)}건 — memdb hygiene')
+    print('\n'.join(out))
+    return 0
+
+
+def cmd_pending(a, conn):
+    lines = mc.pending_lines(conn, mc.resolve_path(a.path), limit=a.n)
+    print('\n'.join(lines) if lines else '(미확인 후보 없음)')
+    return 0
+
+
+def cmd_confirm(a, conn):
+    iid = mc.parse_id(a.id)
+    k, closed, alts = mc.confirm_item(conn, iid, a.kind)
+    print(f'#{iid} 확정 → {k}/{"open" if k == "todo" else "active"}'
+          + (f' · 닫은 할 일 {" ".join("#" + str(x) for x in closed)}' if closed else ''))
+    _print_alts(alts)
+    return 0
+
+
+def cmd_dismiss(a, conn):
+    done, skip = mc.dismiss_items(conn, [mc.parse_id(x) for x in a.ids])
+    print(f'버림 {len(done)}: ' + (' '.join(f'#{x}' for x in done) or '없음')
+          + (f' · 미확인 후보 아님(건너뜀): {" ".join("#" + str(x) for x in skip)}' if skip else ''))
+    return 0 if done or not skip else 1
+
+
+def cmd_hygiene(a, conn):
+    path = mc.resolve_path(a.path)
+    lines, cnt = mc.hygiene(conn, path)
+    print('\n'.join(lines))
+    if a.inbox:
+        r = mc.hygiene_to_inbox(conn, path, lines, cnt)
+        print(f'inbox 에 넣음: note#{r[0]} · inbox#{r[1]}' if r else 'inbox: 볼 것 없음 — 넣지 않음')
+    return 0
+
+
+def cmd_redact_scan(a, conn):
+    path = mc.resolve_path(a.path) if a.path else None
+    print('\n'.join(mc.redact_scan(conn, path=path, apply=a.apply, show=a.n)))
+    return 0
+
+
+def cmd_topics(a, conn):
+    lines = mc.topics_lines(conn, mc.resolve_path(a.path))
+    print('\n'.join(lines) if lines else '(사전 없음 — memdb topic add 또는 conf/topics.json 을 만들고 memdb topic seed)')
+    return 0
+
+
+def cmd_topic(a, conn):
+    if a.op == 'seed':
+        new, upd, same = mc.topic_seed(conn)
+        print(f'토픽 씨앗: 새로 {new} · 고침 {upd} · 그대로 {same}')
+    elif a.op == 'add':
+        path = mc.resolve_path(a.path)
+        new, name = mc.topic_add(conn, path, a.name, aliases=a.alias, desc=a.desc)
+        print(f'{path} 토픽 {name} ' + ('추가' if new else '있음(별칭 · 설명 갱신)'))
+    else:
+        tpath, name, added = mc.topic_alias(conn, mc.resolve_path(a.path), a.name, a.aliases)
+        print(f'{tpath} 토픽 {name} 별칭 ' + (', '.join(added) + ' 더함' if added else '그대로(이미 있음)'))
+    return 0
+
+
+def cmd_backfill_topics(a, conn):
+    st = mc.backfill_topics(conn, path=mc.resolve_path(a.path) if a.path else None, dry_run=a.dry_run)
+
+    def pct(v):
+        return f'{v[1]}/{v[0]} ({100.0 * v[1] / v[0]:.1f}%)' if v[0] else '0/0'
+    tag = '(시험 — 바꾸지 않음) ' if a.dry_run else ''
+    print(f'{tag}대상(토픽 빈 항목) {st["total"]} · 채움 {pct([st["total"], st["filled"]])} · '
+          f'못 채움 {st["total"] - st["filled"]}')
+    for k in mc.KINDS:
+        if k in st['by_kind']:
+            print(f'  {k:<8} {pct(st["by_kind"][k])}')
+    print('  출처별: ' + ' · '.join(f'{k} {pct(v)}' for k, v in sorted(st['by_src'].items())))
+    return 0
+
+
+def cmd_roots(a, conn):
+    print('\n'.join(mc.roots_lines(conn)))
+    return 0
+
+
+def cmd_export(a, conn):
+    sys.stdout.write(mc.export_md(conn, mc.resolve_path(a.path), since=a.since))
+    return 0
+
+
+def cmd_show(a, conn):
+    print(mc.show_text(conn, mc.parse_id(a.id), a.max))
+    return 0
+
+
+def cmd_state(a, conn):
+    t = mc.state_text(conn, mc.resolve_path(a.path), a.max)
+    print(t or '(없음)')
+    return 0
+
+
+def cmd_done(a, conn):
+    iid = mc.parse_id(a.id)
+    mc.set_item_status(conn, iid, 'done', result=a.result)
+    print(f'#{iid} done')
+    return 0
+
+
+def cmd_supersede(a, conn):
+    old, new = mc.parse_id(a.old), mc.parse_id(a.new)
+    added = mc.supersede_item(conn, old, new)
+    print(f'#{old} superseded → #{new}' + (' · 경과 줄 붙임' if added else ''))
+    return 0
+
+
+def cmd_retitle(a, conn):
+    st = mc.retitle(conn, path=mc.resolve_path(a.path) if a.path else None, dry_run=a.dry_run, sample=a.n)
+    tag = '(시험 — 바꾸지 않음) ' if a.dry_run else ''
+    kinds = ' · '.join(f'{k} {v[1]}/{v[0]}' for k, v in sorted(st['by_kind'].items()))
+    print(f'{tag}대상 {st["total"]} · 일반 제목 {st["generic"]} · 바꿈 {st["changed"]}'
+          + (f' ({kinds})' if kinds else '')
+          + f' · 건너뜀: 파일 없음 {st["no_file"]} · 줄 불일치(이미 고침 · 파일 바뀜) {st["mismatch"]}')
+    for iid, kind, old, new in st['sample']:
+        print(mc.clip(f'#{iid} {kind} 「{old}」 → {new}', mc.LINE_MAX))
+    return 0
+
+
+def cmd_dedupe_todos(a, conn):
+    pairs = mc.dedupe_todos(conn, path=mc.resolve_path(a.path) if a.path else None, dry_run=a.dry_run)
+    tag = '(시험 — 바꾸지 않음) ' if a.dry_run else ''
+    print(f'{tag}합칠 쌍 {len(pairs)} (옛 → 새, 유사도)' if pairs else f'{tag}합칠 쌍 없음')
+    for old, new, sim in pairs:
+        print(mc.clip(f'#{old[0]} → #{new[0]} {sim:.2f} {old[1]} [{old[2] or "-"}]  {mc.one_line(old[3])}'
+                      f'  ⇒  {mc.one_line(new[3])}', mc.LINE_MAX))
+    return 0
+
+
+def cmd_invalid(a, conn):
+    iid = mc.parse_id(a.id)
+    mc.set_item_status(conn, iid, 'invalid')
+    print(f'#{iid} invalid')
+    return 0
+
+
+def cmd_note(a, conn):
+    if a.op == 'put':
+        nid = mc.note_put(conn, mc.resolve_path(a.path), a.title, _stdin_text(), session_id=SESSION)
+        print(f'note#{nid}')
+    else:
+        print(mc.note_get(conn, mc.parse_id(a.id), a.start, a.len))
+    return 0
+
+
+def _task_from(conn):
+    """보내는 path: MEMDB_PATH(시험 · 스크립트) → 세션 path(처음 연 폴더 — Bash 로 cd 해도 바뀌지 않게,
+    mc.session_path) . 현재 폴더 기준(path_for_cwd)은 세션을 못 찾을 때만."""
+    env = os.environ.get('MEMDB_PATH')
+    return mc.resolve_path(env) if env else mc.session_path(conn, SESSION)
+
+
+def _task_to(p, force=False):
+    """받는 path — 훅의 주입 범위 밖이면 거절(그 세션은 일을 받지 못해 open 으로 남으므로). --force 면 넣는다."""
+    p = mc.resolve_path(p)
+    why = None if force else mc.task_target_problem(p)
+    if why:
+        raise mc.MemdbError(why + ' · 오타가 아니면 --force')
+    return p
+
+
+def _task_target(conn, p, force=False, transport=None, addrs=None):
+    """받는 path + 전송 방식(0.8.1, 13절 2-1). 반환 (path, 'db'|'rc').
+    db 는 0.8.0 처럼 범위 검사(--force 면 넘김). rc(지정 · conf/transport)는 범위 검사 없음(그 기기의 범위).
+    다른 기기 path(첫 라벨이 이 기기 MEMDB_WS_LABEL 이 아님 — 9절 DB 공유 노트북)는 이 DB 에 세션 기록이 있으면 받고,
+    db 를 지정(--transport db · conf/transport 줄)했으면 기록이 없어도 받는다(rc 와 같게 그 기기의 범위 — 12-17 검토 결함).
+    자동인데 이 DB 에 세션 기록도 없고 범위 밖이면 거절 — 오타인지 다른 기기인지 모르므로 rc 를 따로 적게 한다."""
+    p = mc.resolve_path(p)
+    mode, why, addr = mc.transport_for(conn, p, forced=transport)
+    if mode == 'rc':
+        if addrs is not None:
+            addrs[p] = addr
+        return p, 'rc'
+    if mode is None:
+        if force:
+            return p, 'db'
+        why = mc.task_target_problem(p, conn=conn) or f'{p} 는 memdb 범위 밖'
+        if mc.foreign_label(p):
+            raise mc.MemdbError(f'{why} · 오타면 고치고, 그래도 넣으려면 --force')
+        if '범위 밖' in why:
+            why = f'{p} 는 memdb 범위 밖 · 이 DB 에 세션 기록 없음'
+        raise mc.MemdbError(f'{why} — 오타가 아니고 다른 기기면 --transport rc '
+                            '(또는 conf/transport 에 「접두 rc」), 이 기기면 --force')
+    if why == '지정' or why.startswith('conf/transport'):
+        if mc.foreign_label(p):
+            return p, 'db'
+    prob = None if force else mc.task_target_problem(p, conn=conn)
+    if prob:
+        raise mc.MemdbError(prob + ' · 오타가 아니면 --force')
+    return p, 'db'
+
+
+def _task_meta(conn, tids):
+    with conn.cursor() as c:
+        c.execute('select id, transport, priority, note_id from mem.tasks where id = any(%s)', (list(tids),))
+        r = {x[0]: x[1:] for x in c.fetchall()}
+    conn.rollback()
+    return r
+
+
+def _put_out(conn, made, addrs=None, rc_max=mc.RC_MAX):
+    """task put 출력.
+    - db 대상: 수신자마다 신호 한 줄(13절 1). 같은 path 의 who 는 한 번만 본다. low 는 「깨우지 않음」.
+      그 path 를 실제로 깨울 상주 배달원(박동 90초 안 · wake=on · 그 배달원의 깨울곳 · 범위)이 있으면 한 줄로 묶어
+      「배달원이 깨움 — 신호 보내지 않음」(13절 2-2). 아니면 신호 줄 그대로
+    - rc 대상: 보낼 압축 글(≤ rc_max, 원본 note 번호) — 같은 본문이면 글은 한 번만 보이고 머리만 바꿔 보내게"""
+    addrs = addrs or {}
+    meta = _task_meta(conn, [t for t, _ in made])
+    targets = mc.dispatch_wakeable(conn)
+    disp = bool(targets)
+    who, by_disp, rc = {}, [], []
+    for tid, p in made:
+        tr, prio, _nid = meta.get(tid, ('db', 'normal', None))
+        if tr == 'rc':
+            rc.append((tid, p))
+            continue
+        if prio == 'low':
+            print(f'task#{tid} → {p} · low — 깨우지 않음(다음 입력 · 세션을 열 때 붙음)')
+            continue
+        if disp and p in targets:
+            by_disp.append((tid, p, prio))
+            continue
+        if p not in who:
+            who[p] = mc.who_rows(conn, p)
+        print(mc.wake_hint(conn, tid, p, who[p]))
+    if by_disp:
+        items = ' · '.join(f'task#{t} {p}' + (' [긴급]' if pr == 'urgent' else '') for t, p, pr in by_disp)
+        print(mc.clip(f'{items} — 배달원이 깨움(쉬는 방만 · 몰입 중이면 다음 입력) · 신호 보내지 않음', mc.TASK_LINE_MAX))
+    mc.rc_set_sent_to(conn, [(tid, addrs.get(p)) for tid, p in rc])   # 보고 줄은 이 주소에서 온 것만 적음
+    shown = {}
+    for tid, p in rc:
+        msg = mc.rc_message(conn, tid, rc_max)
+        to = f' to={addrs[p]}' if addrs.get(p) else ''
+        key = meta.get(tid, (None, None, None))[2]
+        if key and key in shown:
+            head = msg.split('\n', 1)[0]
+            print(f'task#{tid} → {p} · rc — task#{shown[key]} 의 글에서 첫 줄만 {head} 로 바꿔 SendMessage{to}')
+            continue
+        if key:
+            shown[key] = tid
+        print(f'task#{tid} → {p} · rc — 아래 글 그대로 SendMessage{to} (끝나면 한 줄 보고가 옴 · 확인 답장 없음)')
+        print(msg)
+        print('---')
+
+
+def _from_message(a, conn):
+    """task put --from-message(0.8.1): 다른 기기에서 받은 rc 글을 이 DB 에 — 압축 글(rc 머리)이면 이 DB 의
+    일로(가져감), 한 줄 보고만으로 된 글이면 보낸 일에 적기(훅이 없거나 훅이 돌지 않은 보고). 글은 표준입력 · 파일,
+    둘 다 없으면 이 세션 transcript 의 가장 최근 rc 머리 메시지 + 한 줄 보고 메시지 전부(모델이 본문을 다시 쓰지 않게).
+    같은 글은 한 번만(다시 해도 그대로)."""
+    here = mc.resolve_path(a.path) if a.path else _task_from(conn)
+    src = a.from_message
+    if src == '-':
+        text = _stdin_text()
+    elif src:
+        with open(src, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    else:
+        text = _stdin_ready_text()
+    msgs = mc.cross_messages(text) if text else []
+    if not text:
+        frm, inner = mc.last_rc_message(conn, SESSION)
+        msgs = ([(frm, inner)] if inner else []) + mc.transcript_rc_reports(conn, SESSION)
+    got, inner_of, reps, n_rep_msgs, skipped = [], {}, [], 0, []
+    for frm, inner in msgs:
+        tid, new = mc.rc_receive(conn, here, frm, inner, SESSION)
+        if tid:
+            got.append((tid, new, frm))
+            inner_of[tid] = inner
+        elif mc.rc_report_only(inner):
+            n_rep_msgs += 1
+            sk = []
+            reps += mc.rc_apply_reports(conn, inner, frm, SESSION, sk)
+            skipped += [(t, k, frm, a) for t, k, a in sk]
+    if not got and not n_rep_msgs:
+        raise mc.MemdbError('rc 머리 [task#N 보낸곳 · 제목] 또는 한 줄 보고 [task#N 끝|실패|질문 — …] 만으로 된 글을 못 찾음 '
+                            '(표준입력 · 파일 · 이 세션의 메시지)')
+    for tid, new, frm in got:
+        if new:
+            print(mc.rc_receive_line(tid, mc.parse_rc_task(inner_of[tid])['id'], frm))
+        else:
+            print(f'task#{tid} 이미 있음(가져감, {here})')
+    if reps:
+        print('보고 적음 ' + ' '.join(f'task#{t}:{k}' for t, k in reps))
+    elif n_rep_msgs and not skipped:
+        print('보고 이미 적힘(또는 이 DB 의 rc 일이 아님)')
+    seen = set()
+    for t, k, frm, adr in skipped:              # 같은 메시지가 transcript 에 두 번 남기도 함 — 한 번만
+        if (t, k) not in seen:
+            seen.add((t, k))
+            print(mc.rc_skip_line(t, k, frm, adr))
+    return 0
+
+
+def cmd_task(a, conn):
+    if a.op == 'put' and a.from_message is not None:
+        return _from_message(a, conn)
+    if a.op in ('put', 'send'):
+        here = mc.resolve_path(a.path) if getattr(a, 'path', None) else _task_from(conn)
+        addrs = {}
+        # 받는 곳 범위 · 전송 방식 확인은 put 만(send 는 0.7.0 꼴 그대로)
+        if a.op == 'put':
+            def to(p, tr=None):
+                return _task_target(conn, p, a.force, tr or a.transport, addrs)
+        else:
+            to = mc.resolve_path
+        if getattr(a, 'batch', None) is not None:
+            if a.batch != '-':
+                raise mc.MemdbError('--batch 는 - (표준입력)만')
+            made = mc.task_put_batch(conn, here, _stdin_text(), from_session=SESSION, resolve=to)
+            nids = sorted({n for n in _batch_notes(conn, [t for t, _ in made]) if n})
+            if nids:
+                print('본문 ' + ' '.join(f'note#{n}' for n in nids) + f' · 일 {len(made)}개')
+            _put_out(conn, made, addrs, a.rc_max)
+            return 0
+        if not a.to or not a.title:
+            raise mc.MemdbError('--to 와 --title 필요 (또는 --batch -)')
+        body = _body(a.body) if a.body is not None else None
+        if body is None and a.op == 'put' and not a.note:
+            body = _stdin_ready_text()       # put: 본문은 표준입력으로(< 파일 · heredoc). 확실히 하려면 --body -
+        tos, modes = [], {}
+        for p in mc.split_paths(a.to):
+            r = to(p)
+            if isinstance(r, tuple):
+                modes[r[0]] = r[1]
+                r = r[0]
+            tos.append(r)
+        made = mc.task_put(conn, here, tos, a.title, body=body,
+                           note_id=mc.parse_id(a.note) if a.note else None, urgent=a.urgent, from_session=SESSION,
+                           priority=getattr(a, 'priority', None), transports=modes)
+        if a.op == 'send' and len(made) == 1:
+            print(f'task#{made[0][0]}')     # 예전 출력 그대로
+            return 0
+        _put_out(conn, made, addrs, getattr(a, 'rc_max', mc.RC_MAX))
+    elif a.op == 'take':
+        print(mc.task_take(conn, mc.parse_id(a.id), SESSION, start=a.start, max_chars=a.max))
+    elif a.op in ('done', 'fail'):
+        st = 'done' if a.op == 'done' else 'failed'
+        res = _body(a.result) if a.result is not None else None
+        t, r = mc.task_finish(conn, mc.parse_id(a.id), st, res, SESSION)
+        if t.get('transport') == 'rc_in':          # 0.8.1: 다른 기기 일 — 한 줄 보고만(상세는 이 DB)
+            print(f'task#{t["id"]} {st}' + (f' → {r}' if r else '') + ' · 보고 한 줄 SendMessage'
+                  + (f' to={t["reply_to"]}' if t.get('reply_to') else '') + ':')
+            print(mc.rc_report_line(mc.rc_ext_id(t), st, r or st))
+            return 0
+        print(f'task#{t["id"]} {st}' + (f' → {r}' if r else '') + f' · {t["from_path"]} 에는 다음 입력 때 한 줄로 알림(답장 안 함)')
+    elif a.op == 'ask':
+        q = ' '.join(a.question)
+        t, addr = mc.task_ask(conn, mc.parse_id(a.id), q, SESSION)
+        if t.get('transport') == 'rc_in':
+            print(f'task#{t["id"]} 질문 적음 · 한 줄 SendMessage' + (f' to={t["reply_to"]}' if t.get('reply_to') else '')
+                  + ':')
+            print(mc.rc_report_line(mc.rc_ext_id(t), 'question', q))
+            return 0
+        print(f'task#{t["id"]} 질문 적음 → {t["from_path"]} 다음 입력에 붙음'
+              + (f' · 급하면 SendMessage to={addr} 「task#{t["id"]} 질문」' if addr else ''))
+    elif a.op == 'show':
+        lines = mc.task_show(conn, [mc.parse_id(x) for x in a.ids])
+        print('\n'.join(lines) if lines else '(없음)')
+    elif a.op == 'list':
+        here = _task_from(conn)
+        lines = mc.task_list(conn, here, to=mc.resolve_path(a.to) if a.to else None, open_only=a.open,
+                             status=a.status, frm=mc.resolve_path(a.frm) if a.frm else None, limit=a.n)
+        print('\n'.join(lines) if lines else '(없음)')
+    else:
+        tid = mc.parse_id(a.id)
+        mc.task_set(conn, tid, a.status, a.result)
+        print(f'task#{tid} {a.status}')
+    return 0
+
+
+def _batch_notes(conn, tids):
+    with conn.cursor() as c:
+        c.execute('select note_id from mem.tasks where id = any(%s)', (tids,))
+        r = [x[0] for x in c.fetchall()]
+    conn.rollback()
+    return r
+
+
+def cmd_who(a, conn):
+    print('\n'.join(mc.who_lines(conn, mc.resolve_path(a.target or a.path), hours=a.hours)))
+    return 0
+
+
+def cmd_inbox(a, conn):
+    if a.op == 'put':
+        iid = mc.inbox_put(conn, mc.resolve_path(a.to), body=_body(a.body), from_path=mc.resolve_path(None),
+                           note_id=mc.parse_id(a.note) if a.note else None)
+        print(f'inbox#{iid}')
+    else:
+        t = mc.inbox_take(conn, mc.resolve_path(a.path), SESSION)
+        print(t or '(없음)')
+    return 0
+
+
+def cmd_import(a, conn):
+    st = mc.import_dirs(conn, a.dirs, dry_run=a.dry_run, log=lambda s: print(s, file=sys.stderr))
+    ratio = (100.0 * st['dated'] / st['items']) if st['items'] else 0.0
+    kinds = ' · '.join(f'{k} {v}' for k, v in sorted(st['by_kind'].items()))
+    tag = '(시험 — 넣지 않음) ' if a.dry_run else ''
+    print(f'{tag}폴더 {st["dirs"]} · 파일 {st["files"]} · 항목 {st["items"]}'
+          + ('' if a.dry_run else f' (새로 {st["new"]}, 이미 있던 것 {st["items"] - st["new"]})')
+          + f' · 날짜 붙음 {st["dated"]}/{st["items"]} ({ratio:.1f}%)')
+    print(f'종류: {kinds}')
+    return 0
+
+
+def cmd_backup(a, conn):
+    out, size, removed = mc.backup(conn)
+    print(f'{out} ({size / 1024:.0f} KB)' + (f' · 오래된 것 {removed}개 지움' if removed else ''))
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog='memdb', description='Claude Code 세션 기억 DB (PostgreSQL)')
+    sp = p.add_subparsers(dest='cmd', required=True)
+
+    x = sp.add_parser('add', help='항목 넣기')
+    x.add_argument('--kind', choices=mc.KINDS)
+    x.add_argument('--title')
+    x.add_argument('--body', help="본문, '-' 면 표준입력")
+    x.add_argument('--issue')
+    x.add_argument('--status', choices=mc.STATUSES)
+    x.add_argument('--path')
+    x.add_argument('--date', help='YYYY-MM-DD (기본 오늘)')
+    x.add_argument('--batch', metavar='-', help='표준입력 JSON lines 여러 개 (줄마다 "topics": [...] 가능)')
+    x.add_argument('--topic', help='토픽(트랙) 이름 · 별칭, 쉼표로 여러 개')
+    x.set_defaults(fn=cmd_add)
+
+    x = sp.add_parser('find', help='찾기')
+    x.add_argument('words', nargs='*')
+    x.add_argument('--kind', help='하나 또는 쉼표로 여러 개')
+    x.add_argument('--since')
+    x.add_argument('--until')
+    x.add_argument('--path')
+    x.add_argument('--all', action='store_true', help='모든 path + 미확인 후보(status unconfirmed)도')
+    x.add_argument('--history', action='store_true',
+                   help='done · superseded · invalid 포함 (안 줘도 기본 범위에서 0건이면 지난 기록까지 본다)')
+    x.add_argument('--raw', action='store_true', help='대화 원문(kind raw)도 포함 (기본은 뺌)')
+    x.add_argument('--topic', help='이 토픽(별칭 가능, 쉼표면 그중 하나)을 가진 것만')
+    x.add_argument('-n', type=int, default=5)
+    x.set_defaults(fn=cmd_find)
+
+    x = sp.add_parser('ask', help='질문 한 줄 → 관련 상위 5 목록 + 1위 본문(≤2000자, 도구 호출 한 번으로)')
+    x.add_argument('question', nargs='+')
+    x.add_argument('--path')
+    x.add_argument('-n', type=int, default=5)
+    x.set_defaults(fn=cmd_ask)
+
+    x = sp.add_parser('synonym', help='같은 말 표(도커=docker …)')
+    ysp = x.add_subparsers(dest='op', required=True)
+    y = ysp.add_parser('add', help='낱말을 canon 묶음에 넣기(멱등)')
+    y.add_argument('term')
+    y.add_argument('canon')
+    y = ysp.add_parser('list', help='묶음 목록(낱말을 주면 그 묶음만)')
+    y.add_argument('term', nargs='?')
+    x.set_defaults(fn=cmd_synonym)
+
+    x = sp.add_parser('wrap', help='네 블록 글(표준입력)로 마무리 — PostCompact 와 같은 규칙')
+    x.add_argument('--path')
+    x.add_argument('--title', help='summary 제목 (기본 「마무리 YYYY-MM-DD HH:MM」)')
+    x.add_argument('--topic', help='[트랙] 이 없는 줄의 기본 토픽 (세션을 알면 current_topic 으로도 적음)')
+    x.set_defaults(fn=cmd_wrap)
+
+    x = sp.add_parser('pending', help='미확인 뜻 후보(wrap 없이 끝난 세션에서 규칙으로 뽑은 것) 목록')
+    x.add_argument('--path')
+    x.add_argument('-n', type=int, default=30)
+    x.set_defaults(fn=cmd_pending)
+
+    x = sp.add_parser('confirm', help='미확인 후보를 정식 항목으로 (끝남이면 같은 제목 열린 할 일을 닫음)')
+    x.add_argument('id')
+    x.add_argument('--kind', choices=mc.UNCONF_KINDS, help='안 주면 규칙이 짐작한 kind')
+    x.set_defaults(fn=cmd_confirm)
+
+    x = sp.add_parser('dismiss', help='미확인 후보 버리기(status invalid)')
+    x.add_argument('ids', nargs='+')
+    x.set_defaults(fn=cmd_dismiss)
+
+    x = sp.add_parser('hygiene', help='위생 보고: 비슷한 열린 할 일 · 결정 쌍, 90일 넘은 할 일, 14일 넘은 미확인')
+    x.add_argument('--path', help='이 path 와 그 아래 (기본 현재 폴더)')
+    x.add_argument('--inbox', action='store_true', help='그 path 의 inbox 에 note 로 넣기(볼 것이 없으면 안 넣음)')
+    x.set_defaults(fn=cmd_hygiene)
+
+    x = sp.add_parser('redact-scan', help='이미 들어간 글의 비밀값 세기(값은 안 보임), --apply 면 백업 뒤 가림')
+    x.add_argument('--path', help='이 path 아래만 (기본 전체 — 훅 기록 hook_events 포함)')
+    x.add_argument('--apply', action='store_true', help='먼저 memdb backup 을 받고 제자리에서 가림')
+    x.add_argument('-n', type=int, default=30, help='보일 행 수')
+    x.set_defaults(fn=cmd_redact_scan)
+
+    x = sp.add_parser('topics', help='토픽 사전 + 트랙별 열린 할 일 수 · 마지막 활동')
+    x.add_argument('--path')
+    x.set_defaults(fn=cmd_topics)
+
+    x = sp.add_parser('topic', help='토픽 사전 고치기')
+    tsp = x.add_subparsers(dest='op', required=True)
+    y = tsp.add_parser('add')
+    y.add_argument('name')
+    y.add_argument('--alias', help='쉼표로 여러 개')
+    y.add_argument('--desc')
+    y.add_argument('--path')
+    y = tsp.add_parser('alias')
+    y.add_argument('name')
+    y.add_argument('aliases', help='쉼표로 여러 개')
+    y.add_argument('--path')
+    tsp.add_parser('seed', help='씨앗 파일(설정 MEMDB_TOPICS_FILE, 기본 conf/topics.json)의 사전 넣기(멱등)')
+    x.set_defaults(fn=cmd_topic)
+
+    x = sp.add_parser('roots', help='범위 파일(conf/memdb_roots) 내용 + 줄마다 덮는 path 수 · 세션 수 · 주입 켬/끔')
+    x.set_defaults(fn=cmd_roots)
+
+    x = sp.add_parser('backfill-topics', help='토픽 빈 기존 항목 채우기(출처 HISTORY_ · SESSION_SUMMARY 제목)')
+    x.add_argument('--path', help='이 path 아래만 (기본 전부)')
+    x.add_argument('--dry-run', action='store_true')
+    x.set_defaults(fn=cmd_backfill_topics)
+
+    x = sp.add_parser('retitle', help='일반 머리말 제목(현상 · 한 일 …)을 「상위 제목 · 원래 제목 [#일감]」으로')
+    x.add_argument('--path', help='이 path 아래만 (기본 전부)')
+    x.add_argument('--dry-run', action='store_true')
+    x.add_argument('-n', type=int, default=10, help='보일 예시 수')
+    x.set_defaults(fn=cmd_retitle)
+
+    x = sp.add_parser('dedupe-todos', help='비슷한 열린 할 일 합치기(오래된 쪽 superseded)')
+    x.add_argument('--path', help='이 path 아래만 (기본 전부)')
+    x.add_argument('--dry-run', action='store_true')
+    x.set_defaults(fn=cmd_dedupe_todos)
+
+    x = sp.add_parser('export', help='DB → 마크다운(표준출력), 되돌리기용')
+    x.add_argument('--path')
+    x.add_argument('--since', help='YYYY-MM-DD — 결정 · 끝난 일 · 요약에 건다')
+    x.set_defaults(fn=cmd_export)
+
+    x = sp.add_parser('show', help='본문 보기')
+    x.add_argument('id')
+    x.add_argument('--max', type=int, default=2000)
+    x.set_defaults(fn=cmd_show)
+
+    x = sp.add_parser('state', help='지금 상태 묶음')
+    x.add_argument('--path')
+    x.add_argument('--max', type=int, default=4000)
+    x.set_defaults(fn=cmd_state)
+
+    x = sp.add_parser('done', help='끝냄')
+    x.add_argument('id')
+    x.add_argument('--result')
+    x.set_defaults(fn=cmd_done)
+
+    x = sp.add_parser('supersede', help='OLD 를 NEW 로 대체')
+    x.add_argument('old')
+    x.add_argument('new')
+    x.set_defaults(fn=cmd_supersede)
+
+    x = sp.add_parser('invalid', help='틀린 항목 표시')
+    x.add_argument('id')
+    x.set_defaults(fn=cmd_invalid)
+
+    x = sp.add_parser('note', help='긴 내용')
+    nsp = x.add_subparsers(dest='op', required=True)
+    y = nsp.add_parser('put')
+    y.add_argument('--title', required=True)
+    y.add_argument('--path')
+    y = nsp.add_parser('get')
+    y.add_argument('id')
+    y.add_argument('--from', dest='start', type=int, default=0)
+    y.add_argument('--len', type=int, default=4000)
+    x.set_defaults(fn=cmd_note)
+
+    x = sp.add_parser('task', help='세션 간 일 (본문은 DB 에 한 번, 깨우기는 SendMessage 「task#N」 한 줄, 답장 대신 task done)')
+    tsp = x.add_subparsers(dest='op', required=True)
+    y = tsp.add_parser('put', help='일 넣기 — 본문은 표준입력(note 하나), --to a,b 면 수신자마다 task(같은 note)')
+    y.add_argument('--to', help='받는 path, 쉼표로 여러 곳')
+    y.add_argument('--title')
+    y.add_argument('--body', help="본문, '-' 면 표준입력(안 주면 표준입력에 글이 있을 때 그것)")
+    y.add_argument('--note', help='이미 있는 note 를 본문으로')
+    y.add_argument('--urgent', action='store_true')
+    y.add_argument('--path', help='보내는 path (기본 이 세션의 path — 처음 연 폴더, cd 와 무관)')
+    y.add_argument('--batch', metavar='-', help='표준입력 JSON lines {"to","title","body"?,"note"?,"urgent"?} 여러 일을 한 번에')
+    y.add_argument('--force', action='store_true', help='받는 path 가 memdb 범위 밖이어도 넣기(기본은 거절)')
+    y.add_argument('--priority', choices=mc.TASK_PRIORITIES,
+                   help='urgent 바로 깨움 · normal(기본) 방이 쉬면 묶어서 · low 안 깨움(배달원 기준, 0.8.1)')
+    y.add_argument('--transport', choices=('auto', 'db', 'rc'), default='auto',
+                   help='db 본문은 이 DB · rc 다른 기기(압축 글을 SendMessage 로) · auto(기본: conf/transport → '
+                        '이 DB 세션 기록 · 범위)')
+    y.add_argument('--rc-max', type=int, default=mc.RC_MAX, help='rc 압축 글 상한(자, 머리 포함)')
+    y.add_argument('--from-message', nargs='?', const='', default=None, metavar='-|FILE',
+                   help='다른 기기에서 받은 rc 글 [task#N 보낸곳 · 제목] 을 이 DB 의 일로(가져감), 한 줄 보고 '
+                        '[task#N 끝 — …] 만으로 된 글이면 보낸 일에 적기 — 글은 표준입력 · 파일, 없으면 이 세션의 '
+                        '가장 최근 rc 메시지와 보고 메시지')
+    y = tsp.add_parser('send', help='(예전 꼴) put 과 같음 — 본문은 --body')
+    y.add_argument('--to', required=True)
+    y.add_argument('--title', required=True)
+    y.add_argument('--body')
+    y.add_argument('--note')
+    y.add_argument('--urgent', action='store_true')
+    y = tsp.add_parser('take', help='일 읽기 + 가져가기(open → taken, 받는 path 열린 할 일에 「task#N 진행 중」)')
+    y.add_argument('id')
+    y.add_argument('--max', type=int, default=mc.TASK_BODY_MAX)
+    y.add_argument('--from', dest='start', type=int, default=0)
+    y = tsp.add_parser('done', help='끝냄 — 답장 메시지 대신(보낸 곳에는 다음 입력 때 한 줄)')
+    y.add_argument('id')
+    y.add_argument('--result', help="결과 한 줄, '-' 면 표준입력(길거나 여러 줄이면 note 로)")
+    y = tsp.add_parser('fail', help='못 함')
+    y.add_argument('id')
+    y.add_argument('--result', help='이유 한 줄')
+    y = tsp.add_parser('ask', help='보낸 곳에 질문 한 줄(결정 필요)')
+    y.add_argument('id')
+    y.add_argument('question', nargs='+')
+    y = tsp.add_parser('show', help='결과 보기(여러 id 한 번에) — 끝남 · 질문을 본 것으로 적음')
+    y.add_argument('ids', nargs='+')
+    y = tsp.add_parser('list')
+    y.add_argument('--to')
+    y.add_argument('--from', dest='frm')
+    y.add_argument('--status', help='open · taken · done · failed · cancelled, 쉼표로 여러 개')
+    y.add_argument('--open', action='store_true', help='open · taken 만')
+    y.add_argument('-n', type=int, default=30)
+    y = tsp.add_parser('set', help='상태 바로 바꾸기(끝 상태는 done/fail 과 같게 처리)')
+    y.add_argument('id')
+    y.add_argument('status', choices=mc.TASK_STATUSES)
+    y.add_argument('--result')
+    x.set_defaults(fn=cmd_task)
+
+    x = sp.add_parser('dispatch', help='배달원(상주, 13절 2-2) — 쉬는 방을 MEMDB_WAKE_CMD 로 깨우고 허브에 끝남을 묶어 알림')
+    x.add_argument('--once', action='store_true', help='한 번 보고 끝(시험 · cron)')
+    x.add_argument('--scope', help='이 path 아래 일만 (기본 전부)')
+    x.add_argument('--wake-cmd', help='깨우기 명령 틀 (기본 설정 MEMDB_WAKE_CMD) — {path} {target} {text}')
+    x.add_argument('--targets', help='path → 깨울곳 파일 (기본 설정 MEMDB_WAKE_TARGETS = conf/wake_targets)')
+    x.add_argument('--batch-s', type=int, default=120, help='normal 묶음 초')
+    x.add_argument('--done-every-s', type=int, default=600, help='허브 끝남 알림 최대 간격(초)')
+    x.add_argument('--tick', type=float, default=5.0, help='NOTIFY 없을 때 보는 간격(초)')
+    x.add_argument('--dry-run', action='store_true', help='명령 · DB 를 바꾸지 않고 할 일만 보임')
+    x.set_defaults(fn=None)
+
+    x = sp.add_parser('who', help='그 path(처음 연 폴더 기준)의 살아 있는 세션 · 마지막 활동 · 쉼/일함 · SendMessage 주소')
+    x.add_argument('target', nargs='?', help='path (기본 현재 폴더)')
+    x.add_argument('--path')
+    x.add_argument('--hours', type=int, default=mc.WHO_HOURS)
+    x.set_defaults(fn=cmd_who)
+
+    x = sp.add_parser('inbox', help='참고 알림')
+    isp = x.add_subparsers(dest='op', required=True)
+    y = isp.add_parser('put')
+    y.add_argument('--to', required=True)
+    y.add_argument('--body')
+    y.add_argument('--note')
+    y = isp.add_parser('take')
+    y.add_argument('--path')
+    x.set_defaults(fn=cmd_inbox)
+
+    x = sp.add_parser('import', help='claude-sessions 마크다운 가져오기')
+    x.add_argument('dirs', nargs='+')
+    x.add_argument('--dry-run', action='store_true')
+    x.set_defaults(fn=cmd_import)
+
+    x = sp.add_parser('backup', help='pg_dump 백업')
+    x.set_defaults(fn=cmd_backup)
+
+    x = sp.add_parser('health', help='상태 점검')
+    x.set_defaults(fn=None)
+    return p
+
+
+def main(argv=None):
+    a = build_parser().parse_args(argv)
+    if a.cmd == 'health':
+        lines, up = mc.health_lines()
+        print('\n'.join(lines))
+        return 0 if up else 1
+    if a.cmd == 'dispatch':
+        import memdb_dispatch as md
+        try:
+            return md.run(scope=mc.resolve_path(a.scope) if a.scope else None, once=a.once, wake_cmd=a.wake_cmd,
+                          targets_file=a.targets, batch_s=a.batch_s, done_every_s=a.done_every_s, tick_s=a.tick,
+                          dry_run=a.dry_run)
+        except mc.MemdbError as e:
+            print(f'memdb: {e}', file=sys.stderr)
+            return 1
+    conn = None
+    try:
+        conn = mc.connect()
+        return a.fn(a, conn)
+    except mc.MemdbError as e:
+        print(f'memdb: {e}', file=sys.stderr)
+        return 1
+    except psycopg2.Error as e:
+        print(f'memdb: DB 오류 — {mc._first_line(e)}', file=sys.stderr)
+        return 1
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
