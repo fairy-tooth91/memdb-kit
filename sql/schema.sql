@@ -587,5 +587,5 @@ $fn$;
 commit;
 
 -- 판 — CHANGELOG.md 의 맨 위 판과 같게 둔다(스키마를 다시 적용하면 갱신)
-insert into mem.meta(key, value, updated_at) values ('schema_version', '0.8.1', now())
+insert into mem.meta(key, value, updated_at) values ('schema_version', '0.8.2', now())
 on conflict (key) do update set value = excluded.value, updated_at = now();

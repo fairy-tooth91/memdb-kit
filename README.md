@@ -2,7 +2,7 @@
 
 한국어 | [English](README.en.md)
 
-Claude Code 세션의 기억을 PostgreSQL 에 두는 훅 + 명령 묶음. 판 0.8.1 ([변경 기록](docs/CHANGELOG.md))
+Claude Code 세션의 기억을 PostgreSQL 에 두는 훅 + 명령 묶음. 판 0.8.2 ([변경 기록](docs/CHANGELOG.md))
 
 > **English summary** — memdb-kit stores Claude Code session memory (current state, decisions, todos, done items, facts, raw prompts) in PostgreSQL instead of markdown notes. Six Claude Code hooks record transcripts and compaction summaries and inject a compact "current state" (≤4000 chars) at session start, after compaction, and when a prompt asks about past work. A small CLI (`memdb`) lets the model search (`ask`, `find`, `show`) and record (`wrap`, `add`) with one tool call. Secrets and `<private>…</private>` spans are masked before anything is stored. Sessions can hand work to each other through the DB (`memdb task put` — the body is written once, the receiver is woken with a one-line signal or by an optional dispatcher daemon, results come back as one line), including sessions on another machine via Remote Control. Requires PostgreSQL ≥ 14 with `ltree` and `pg_trgm`, python ≥ 3.8 and psycopg2. Install with `./install.sh --dsn "…"`, remove with `./uninstall.sh`. Korean-first docs; Korean stemming is rule-based (no morphological analyzer). License: MIT (see `LICENSE`).
 
@@ -76,6 +76,7 @@ git clone <이 저장소> ~/memdb-kit && cd ~/memdb-kit
 | `MEMDB_BACKUP_DIR` · `MEMDB_BACKUP_KEEP` · `MEMDB_LOG_DIR` | `backup/` · 14 · `log/` | 백업 · 훅 오류 로그 |
 | `MEMDB_PYTHON` | (install 이 적음) | `bin/memdb` 를 돌릴 python |
 | `MEMDB_NOISE_PREFIXES` | (없음) | 다른 훅이 넣는 입력의 머리(원문 추출 · 선주입에서 뺀다) |
+| `MEMDB_META_HUMAN` | (없음) | `telegram` 이면 isMeta 로 오는 텔레그램 채널 입력(`<channel source="plugin:telegram…">`)을 사람 입력으로 기록(태그는 벗김). 다른 isMeta 입력은 그대로 뺀다 |
 | `MEMDB_TRANSPORT_FILE` | `conf/transport` | `task put` 의 받는 path 접두 → `db`(같은 DB) · `rc`(다른 기기, 압축 글) [+ SendMessage 주소]([예시](conf/transport.example)) |
 | `MEMDB_WAKE_CMD` | (없음) | 배달원이 쉬는 방에 한 줄을 넣는 명령 틀 — `{path}` `{target}` `{text}` 를 셸 인용해 채운다. 비우면 깨우지 않고 쌓기만 |
 | `MEMDB_WAKE_TARGETS` | `conf/wake_targets` | 배달원이 깨울 곳 — 한 줄에 `path 깨울곳`(깨울곳 = 명령 틀의 `{target}`)([예시](conf/wake_targets.example)) |

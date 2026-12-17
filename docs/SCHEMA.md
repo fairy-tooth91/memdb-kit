@@ -1,6 +1,6 @@
 # memdb 표 문서 (스키마 `mem`)
 
-- 기준판: **0.8.1** (0.7.0 비밀값 가림 · 미확인 뜻 후보 · 대체 후보와 위생 · SessionEnd 예산과 따라잡기, 0.8.0 세션 간 일(같은 기기), 0.8.1 다른 기기 rc · transport · 배달원). 판별 변경은 [CHANGELOG.md](CHANGELOG.md), 설계는 [DESIGN.md](DESIGN.md)
+- 기준판: **0.8.2** (0.7.0 비밀값 가림 · 미확인 뜻 후보 · 대체 후보와 위생 · SessionEnd 예산과 따라잡기, 0.8.0 세션 간 일(같은 기기), 0.8.1 다른 기기 rc · transport · 배달원). 판별 변경은 [CHANGELOG.md](CHANGELOG.md), 설계는 [DESIGN.md](DESIGN.md)
 - 정의 원본: [`sql/schema.sql`](../sql/schema.sql) (멱등 — 여러 번 적용해도 됨). 이 문서와 다르면 schema.sql 이 맞다
 - 접속: 설정 `MEMDB_DSN`(libpq DSN — 소켓 · TCP 모두). 예 `psql -d "host=/var/run/postgresql dbname=claude_mem"`
 - 확장: `ltree`(경로), `pg_trgm`(한글 부분 일치 · 유사도)

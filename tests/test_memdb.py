@@ -3924,6 +3924,54 @@ class C46_SessionEndBudget(unittest.TestCase):
         q('delete from mem.items where session_id = %s', (sid,))     # 큰 원문은 바로 지운다(모듈 정리 시간을 줄이게)
 
 
+class C47_MetaHuman(unittest.TestCase):
+    """0.8.2: MEMDB_META_HUMAN=telegram 이면 isMeta 인 텔레그램 채널 입력을 사람 입력으로(감싼 태그는 벗김), 꺼져 있으면 지금처럼 뺀다.
+    다른 세션 메시지 · 정기 작업 입력(isMeta)은 켜도 뺀다."""
+
+    TG = '<channel source="plugin:telegram:telegram" chat_id="1" message_id="2" user="u" ts="2026-12-17T01:00:00Z">C47 채널 입력\n둘째 줄</channel>'
+
+    def lines(self):
+        def meta(text, origin):
+            return j({'type': 'user', 'uuid': str(uuid.uuid4()), 'timestamp': '2026-12-16T03:00:00Z', 'isMeta': True,
+                      'origin': origin, 'message': {'role': 'user', 'content': text}})
+        def att(text, origin):
+            return j({'type': 'attachment', 'uuid': str(uuid.uuid4()), 'timestamp': '2026-12-16T03:00:00Z',
+                      'attachment': {'type': 'queued_command', 'prompt': text, 'origin': origin, 'commandMode': 'prompt',
+                                     'isMeta': True}})
+        ch = lambda mid, body: ('<channel source="plugin:telegram:telegram" chat_id="1" message_id="%s" user="u" '
+                                'ts="2026-12-17T01:00:00Z">%s</channel>' % (mid, body))
+        return [
+            att(ch(7, 'C47 도중 입력'), {'kind': 'channel'}),
+            meta(ch(7, 'C47 도중 입력'), {'kind': 'channel'}),      # 같은 message_id — 겹치지 않아야
+            att(ch(8, 'C47 도중 둘'), {'kind': 'channel'}),
+            att('[SCHEDULED TASK] C47 도중 정기', {}),
+            meta(self.TG, {'kind': 'channel'}),
+            meta('<channel source="plugin:other:x" chat_id="1">C47 다른 채널</channel>', {'kind': 'channel'}),
+            meta('[SCHEDULED TASK] C47 정기 입력', {}),
+            meta('C47 다른 세션 메시지', {'kind': 'peer'}),
+            tl_user('C47 보통 입력'),
+        ]
+
+    def run_with(self, tag, env):
+        sid = new_sid(tag)
+        tp = os.path.join(SCR, sid + '.jsonl')
+        write_lines(tp, self.lines(), mode='w')
+        register(sid, transcript=tp)
+        rc, out, _ = run_hook({'hook_event_name': 'Stop', 'session_id': sid, 'cwd': CWD_PROJ, 'transcript_path': tp}, env=env)
+        self.assertEqual((rc, out), (0, ''))
+        return sorted(r[2] for r in q("""select id, title, body from mem.items where session_id = %s and kind = 'raw'
+                                         and title like '사람 입력:%%'""", (sid,)))
+
+    def test_off_by_default(self):
+        self.assertEqual(self.run_with('c47a', None), ['C47 보통 입력'])
+
+    def test_telegram_on(self):
+        got = self.run_with('c47b', {'MEMDB_META_HUMAN': 'telegram'})
+        self.assertEqual(got, ['C47 도중 둘', 'C47 도중 입력', 'C47 보통 입력', 'C47 채널 입력\n둘째 줄'])
+
+    def test_unknown_value_keeps_off(self):
+        self.assertEqual(self.run_with('c47c', {'MEMDB_META_HUMAN': 'peer'}), ['C47 보통 입력'])
+
 
 if __name__ == '__main__':
     unittest.main()

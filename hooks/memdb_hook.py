@@ -448,6 +448,21 @@ _SKIP_PREFIX = ('<task-notification', '<local-command', '[Request interrupted')
 _NOISE_LINE_PREFIX = ('<command-name>', '<command-message>', '<local-command-stdout>')
 # 7절 4: 다른 훅이 넣은 입력(예: 자동 저장 알림)은 통째로 뺀다 — 설정 MEMDB_NOISE_PREFIXES(| 로 나눔)로 더한다.
 # 13절 0.8.1: 배달원(memdb dispatch)이 넣은 입력 `[memdb 일 …` 도 사람 입력이 아니다(늘 뺀다)
+# 0.8.2: isMeta 로 오는 입력 중 사람 입력으로 칠 것 — 설정 MEMDB_META_HUMAN(쉼표로 나눔, 지금은 telegram 만). 기본 꺼짐.
+# 텔레그램 채널 플러그인 입력은 isMeta 로 오되 본문이 `<channel source="plugin:telegram…">…</channel>` 로 감싸여 있다.
+_META_HUMAN = {x.strip().lower() for x in (cfg.get('MEMDB_META_HUMAN', '') or '').split(',') if x.strip()}
+_TG_KEY_RE = re.compile(r'<channel\b[^>]*?\bmessage_id="([^"]+)"')
+
+
+def _tg_head(d):
+    m = d.get('message')
+    c = m.get('content') if isinstance(m, dict) else None
+    a = d.get('attachment')
+    s = c if isinstance(c, str) else (a.get('prompt') if isinstance(a, dict) else '')
+    return str(s or '')[:600]
+
+
+_TG_CHANNEL_RE = re.compile(r'\A\s*<channel\s+source="plugin:telegram[^">]*"[^>]*>(.*?)(?:</channel>)?\s*\Z', re.S)
 _NOISE_INPUT_PREFIX = tuple(x for x in (cfg.get('MEMDB_NOISE_PREFIXES', '') or '').split('|') if x) + ('[memdb 일 ',)
 
 
@@ -462,11 +477,26 @@ def _line_date(d):
 
 
 def _human_text(d):
-    """사람 입력이면 본문, 아니면 None. tool_result · isMeta · 요약문 · 알림은 뺀다."""
-    if d.get('type') != 'user' or d.get('isMeta') or d.get('isCompactSummary') or d.get('isSidechain'):
+    """사람 입력이면 본문, 아니면 None. tool_result · isMeta · 요약문 · 알림은 뺀다(0.8.2: MEMDB_META_HUMAN=telegram 이면 텔레그램 채널 입력은 isMeta 여도 넣는다)."""
+    if d.get('type') == 'attachment':
+        # 0.8.2: 모델이 일하는 도중 들어온 텔레그램 입력 — attachment.type queued_command, attachment.prompt 문자열
+        a = d.get('attachment')
+        if not ('telegram' in _META_HUMAN and isinstance(a, dict) and a.get('type') == 'queued_command'
+                and not d.get('isSidechain') and isinstance(a.get('prompt'), str)):
+            return None
+        d = {'type': 'user', 'isMeta': True, 'message': {'content': a['prompt']}}
+    if d.get('type') != 'user' or d.get('isCompactSummary') or d.get('isSidechain'):
         return None
     m = d.get('message')
     cont = m.get('content') if isinstance(m, dict) else None
+    if d.get('isMeta'):
+        # 0.8.2: 설정이 켜졌고 텔레그램 채널 입력(문자열 본문)일 때만 사람 입력으로 — 감싼 태그를 벗기고 본문만. 그 밖의 isMeta 는 지금처럼 뺀다
+        mt = _TG_CHANNEL_RE.match(cont) if ('telegram' in _META_HUMAN and isinstance(cont, str)) else None
+        if not mt:
+            return None
+        cont = mt.group(1).strip()
+        if not cont:
+            return None
     if isinstance(cont, str):
         parts = [cont]
     elif isinstance(cont, list):
@@ -606,6 +636,7 @@ def extract_transcript(mc, conn, inp, path, sid, keep_cut=False):
     last_done, lineno, cut = start, 0, False
     mark = None                          # 12절 2: 이 묶음의 마지막 memdb wrap 줄 [시각, 그 뒤 사람 입력 수]
     sent = []                            # 13절 0.8.1: 이 묶음의 rc 머리 SendMessage [(task id, 보낸곳, 주소)]
+    tg_seen = set()                      # 0.8.2: 이번 읽기에서 넣은 텔레그램 입력의 message_id(① 와 ② 겹침 방지)
 
     def flush():
         nonlocal humans, files, bashes, chunk_lo, size, mark, sent
@@ -634,6 +665,8 @@ def extract_transcript(mc, conn, inp, path, sid, keep_cut=False):
                 flush()
             last_done = lineno
             is_user = b'"type":"user"' in raw
+            if not is_user and _META_HUMAN and b'"queued_command"' in raw and b'"type":"attachment"' in raw:
+                is_user = True              # 0.8.2: 도중 입력(attachment) — _human_text 가 걸러낸다
             if not is_user and b'"tool_use"' not in raw:
                 continue
             try:
@@ -645,6 +678,14 @@ def extract_transcript(mc, conn, inp, path, sid, keep_cut=False):
             on = _line_date(d)
             if is_user:
                 t = _human_text(d)
+                if t and d.get('isMeta') or t and d.get('type') == 'attachment':
+                    # 같은 텔레그램 입력이 ① 턴 시작 입력과 ② 도중 입력 둘로 오면 겹치지 않게 — 채널 태그의 message_id 로 이번 읽기 안에서 거른다
+                    mm = _TG_KEY_RE.search(_tg_head(d))
+                    if mm:
+                        if mm.group(1) in tg_seen:
+                            t = None
+                        else:
+                            tg_seen.add(mm.group(1))
                 if t:
                     humans.append((lineno, on, d.get('uuid'), t))
                     size += min(len(t), HUMAN_MAX)

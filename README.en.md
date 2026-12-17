@@ -2,7 +2,7 @@
 
 # memdb-kit
 
-A bundle of hooks and commands that keeps Claude Code session memory in PostgreSQL. Version 0.8.1 ([changelog](docs/CHANGELOG.md), Korean)
+A bundle of hooks and commands that keeps Claude Code session memory in PostgreSQL. Version 0.8.2 ([changelog](docs/CHANGELOG.md), Korean)
 
 > **Summary** — memdb-kit stores Claude Code session memory (current state, decisions, todos, done items, facts, raw prompts) in PostgreSQL instead of markdown notes. Six Claude Code hooks record transcripts and compaction summaries and inject a compact "current state" (≤4000 chars) at session start, after compaction, and when a prompt asks about past work. A small CLI (`memdb`) lets the model search (`ask`, `find`, `show`) and record (`wrap`, `add`) with one tool call. Secrets and `<private>…</private>` spans are masked before anything is stored. Sessions can hand work to each other through the DB (`memdb task put` — the body is written once, the receiver is woken with a one-line signal or by an optional dispatcher daemon, results come back as one line), including sessions on another machine via Remote Control. Requires PostgreSQL ≥ 14 with `ltree` and `pg_trgm`, python ≥ 3.8 and psycopg2. Install with `./install.sh --dsn "…"`, remove with `./uninstall.sh`. Docs are Korean-first (this README is the English version); Korean stemming is rule-based (no morphological analyzer). License: MIT (see `LICENSE`).
 
@@ -77,6 +77,7 @@ Connecting to a DB on another PC (e.g. from a laptop over a VPN or private netwo
 | `MEMDB_BACKUP_DIR` · `MEMDB_BACKUP_KEEP` · `MEMDB_LOG_DIR` | `backup/` · 14 · `log/` | Backups and hook error log |
 | `MEMDB_PYTHON` | (written by install) | python used to run `bin/memdb` |
 | `MEMDB_NOISE_PREFIXES` | (none) | Heads of prompts injected by other hooks (excluded from raw extraction and pre-injection) |
+| `MEMDB_META_HUMAN` | (none) | `telegram` records Telegram channel prompts that arrive flagged isMeta (`<channel source="plugin:telegram…">`) as human input (wrapper tag stripped). Other isMeta prompts stay excluded |
 | `MEMDB_TRANSPORT_FILE` | `conf/transport` | Maps the recipient path prefix of `task put` to `db` (same DB) or `rc` (another machine, compressed text) [+ SendMessage address] ([example](conf/transport.example)) |
 | `MEMDB_WAKE_CMD` | (none) | Command template the dispatcher uses to insert one line into an idle room — `{path}` `{target}` `{text}` are filled in shell-quoted. If empty, it does not wake anyone and just queues |
 | `MEMDB_WAKE_TARGETS` | `conf/wake_targets` | Where the dispatcher wakes — one `path wake-target` per line (wake-target = `{target}` of the command template) ([example](conf/wake_targets.example)) |

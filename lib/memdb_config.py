@@ -38,6 +38,8 @@ KEYS = {
     'MEMDB_PYTHON': ('', 'bin/memdb 를 돌릴 python(3.8+ · psycopg2). PATH 의 python3 가 맞지 않을 때 install.sh 가 적는다'),
     'MEMDB_NOISE_PREFIXES': ('', '(선택) 이 글로 시작하는 사람 입력은 다른 훅이 넣은 것으로 보고 원문 추출 · 선주입에서 '
                                  '뺀다. | 로 나눈다(예: "[자동 저장]|[알림]")'),
+    'MEMDB_META_HUMAN': ('', '(선택) isMeta 로 오는 입력 중 사람 입력으로 기록할 것. telegram = 텔레그램 채널 플러그인 입력'
+                             '(<channel source="plugin:telegram…"> 로 시작). 비우면 isMeta 는 모두 뺀다(기본)'),
     # 0.8.x 세션 간 일 시키기(task) — 다른 기기 · 배달원
     'MEMDB_TRANSPORT_FILE': ('{home}/conf/transport',
                              '받는 path 접두 → 전송 방식 파일(줄마다 "path접두 db|rc [SendMessage 주소]"). '
